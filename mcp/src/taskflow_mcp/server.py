@@ -14,12 +14,14 @@ to a release via the release_id field of the task/note/folder tools.
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
+import asyncio
 import base64
 import binascii
 import logging
 import logging.handlers
 import os
 import re
+import socket
 import threading
 
 from mcp.server.fastmcp import FastMCP
@@ -30,11 +32,17 @@ from .schema_cleanup import cleanup_registered_tools
 
 _client: TaskFlowClient | None = None
 _config: Config | None = None
+# "both" transport: main() initializes and owns the shared client before any
+# transport starts, and the lifespan becomes a no-op. Without this, the
+# uvicorn app (HTTP side) runs the same lifespan: on a busy port uvicorn's
+# shutdown executes the lifespan teardown and closes the client out from
+# under the still-running stdio session — every tool call then fails with
+# "TaskFlow client is not initialized".
+_globals_owned_externally = False
 
 
-@asynccontextmanager
-async def lifespan(_server: FastMCP):
-    global _client, _config
+async def _init_globals() -> None:
+    global _config, _client
     _config = load_config()
     _client = TaskFlowClient(
         api_base=_config.api_base,
@@ -45,11 +53,25 @@ async def lifespan(_server: FastMCP):
     )
     # Initialize the reset timestamp so periodic reconnect logic works
     await _client.reset()
+
+
+async def _teardown_globals() -> None:
+    global _client
+    if _client is not None:
+        await _client.close()
+        _client = None
+
+
+@asynccontextmanager
+async def lifespan(_server: FastMCP):
+    if _globals_owned_externally:
+        yield
+        return
+    await _init_globals()
     try:
         yield
     finally:
-        await _client.close()
-        _client = None
+        await _teardown_globals()
 
 
 def get_client() -> TaskFlowClient:
@@ -79,8 +101,27 @@ _HOWTO_INSTRUCTIONS = (
     "Subagents: skip `howto` and `whoami` — the main session already knows the "
     "rules and the token permissions; use the tools you were given directly. "
     "Whenever you filter by or set a task status, call `statuses_list` first "
-    "— the status set is per-user configuration, not a fixed list."
+    "— the status set is per-user configuration, not a fixed list. "
+    "TaskFlow is for durable knowledge — tasks, documents, facts, hypotheses, "
+    "decisions, test results — not for agent activity logs."
 )
+
+# Guidance appended to the tools agents use to write content: keep TaskFlow
+# free of agent activity journals (which agent ran, what failed when, …).
+_CONTENT_POLICY = (
+    "Do not use TaskFlow as an activity journal: record only durable "
+    "knowledge — tasks, documents, facts, hypotheses, decisions, test "
+    "results. Do not write agent run logs (which agent was launched, what "
+    "failed when, step-by-step progress narration)."
+)
+
+
+def _with_content_policy(fn):
+    """Append _CONTENT_POLICY to the tool docstring before @mcp.tool()
+    (applied above) reads it — a concatenated docstring literal would not
+    set __doc__ at all."""
+    fn.__doc__ = (fn.__doc__ or "") + "\n\n" + _CONTENT_POLICY
+    return fn
 
 
 mcp = FastMCP("taskflow", instructions=_HOWTO_INSTRUCTIONS, lifespan=lifespan)
@@ -235,6 +276,7 @@ def _task_body(
 
 
 @mcp.tool()
+@_with_content_policy
 async def task_create(
     title: str,
     description: str | None = None,
@@ -341,6 +383,7 @@ async def note_get(note_id: str) -> dict:
 
 
 @mcp.tool()
+@_with_content_policy
 async def note_create(
     title: str,
     content: str | None = None,
@@ -460,6 +503,7 @@ async def comment_list(
 
 
 @mcp.tool()
+@_with_content_policy
 async def comment_create(
     task_id: str,
     content: str,
@@ -501,6 +545,7 @@ async def note_comment_list(note_id: str) -> list:
 
 
 @mcp.tool()
+@_with_content_policy
 async def note_comment_create(
     note_id: str,
     content: str,
@@ -926,9 +971,33 @@ def _make_http_server(config: Config):
     )
 
 
+def _port_is_free(host: str, port: int) -> bool:
+    """Check the bind address up front so a busy port (another instance's
+    HTTP transport) is reported as a clean skip instead of a uvicorn bind
+    failure mid-startup. Best-effort: a race is still possible, the
+    exception handler in _serve is the backstop."""
+    try:
+        family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        with socket.socket(family) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((host, port))
+        return True
+    except OSError:
+        return False
+
+
 def _run_http_background(config: Config) -> threading.Thread | None:
     """Start the HTTP server in a daemon thread; stdio keeps working even if
     the port is busy (e.g. another session's server already owns it)."""
+
+    if not _port_is_free(config.host, config.port):
+        logging.getLogger("taskflow-mcp").warning(
+            "HTTP transport skipped: %s:%s is already in use (another "
+            "taskflow-mcp instance?) — stdio continues without HTTP",
+            config.host,
+            config.port,
+        )
+        return None
 
     def _serve() -> None:
         try:
@@ -956,11 +1025,18 @@ def main() -> None:
 
     if config.transport == "both":
         # stdio on the main thread for the local MCP client, HTTP in a
-        # daemon thread for network clients — one process, one TaskFlow client
+        # daemon thread for network clients — one process, one TaskFlow
+        # client, owned by main(): the lifespan is disabled so uvicorn's
+        # startup/shutdown (e.g. port busy) cannot create or close the
+        # client out from under the stdio session.
+        global _globals_owned_externally
+        _globals_owned_externally = True
+        asyncio.run(_init_globals())
         http_thread = _run_http_background(config)
         mcp.run(transport="stdio")
         if http_thread is not None:
             http_thread.join(timeout=5)
+        asyncio.run(_teardown_globals())
         return
 
     # streamable-http only

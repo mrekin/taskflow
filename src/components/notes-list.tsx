@@ -101,6 +101,7 @@ export function NotesList() {
     fetchFolders,
     createFolder,
     updateFolder,
+    updateNote,
     deleteFolder,
     selectedFolderId,
     noteSearchQuery,
@@ -433,6 +434,81 @@ export function NotesList() {
     return directChildren + directNotes;
   };
 
+  // Drag-and-drop state (native HTML5 DnD, "into folder" only, like the sidebar tree)
+  const [draggedItem, setDraggedItem] = useState<{ id: string; type: 'folder' | 'note' } | null>(null);
+  const [dropTargetFolderId, setDropTargetFolderId] = useState<string | null>(null);
+
+  const canDragItem = (ownerId: string) => !isGuest && ownerId === currentUserId;
+
+  const handleItemDragStart = (e: React.DragEvent, id: string, type: 'folder' | 'note') => {
+    e.dataTransfer.setData('text/plain', JSON.stringify({ id, type }));
+    e.dataTransfer.effectAllowed = 'move';
+    setDraggedItem({ id, type });
+  };
+
+  const handleItemDragEnd = () => {
+    setDraggedItem(null);
+    setDropTargetFolderId(null);
+  };
+
+  // Reject drops that would desync or corrupt the hierarchy: search mode shows
+  // cross-project results (server does not validate projectId), and a folder
+  // must not be dropped into its own descendant.
+  const isDropAllowed = (targetFolder: NoteFolder): boolean => {
+    if (!draggedItem || isSearching || targetFolder.id === draggedItem.id) return false;
+    const dragged =
+      draggedItem.type === 'folder'
+        ? folders.find((f) => f.id === draggedItem.id)
+        : notes.find((n) => n.id === draggedItem.id);
+    if (!dragged) return false;
+    if (dragged.projectId !== targetFolder.projectId) return false;
+    if (draggedItem.type === 'folder') {
+      let current: NoteFolder | undefined = targetFolder;
+      const visited = new Set<string>();
+      while (current) {
+        if (current.id === draggedItem.id) return false;
+        if (visited.has(current.id)) break;
+        visited.add(current.id);
+        current = current.parentId ? folders.find((f) => f.id === current!.parentId) : undefined;
+      }
+    }
+    return true;
+  };
+
+  const handleFolderCardDragOver = (e: React.DragEvent, targetFolder: NoteFolder) => {
+    if (!isDropAllowed(targetFolder)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    setDropTargetFolderId(targetFolder.id);
+  };
+
+  const handleFolderCardDrop = async (e: React.DragEvent, targetFolder: NoteFolder) => {
+    e.preventDefault();
+    setDropTargetFolderId(null);
+    if (!isDropAllowed(targetFolder)) return;
+    const dragged = draggedItem!;
+    if (dragged.type === 'folder') {
+      // store updateFolder throws on failure (server validates cycles/depth)
+      try {
+        await updateFolder(dragged.id, { parentId: targetFolder.id });
+        toast.success(`Folder moved to "${targetFolder.name}"`);
+      } catch (error: unknown) {
+        const message =
+          error instanceof Error ? error.message : 'Failed to move folder';
+        toast.error(message);
+      }
+    } else {
+      // store updateNote returns a success/error signal instead of throwing
+      const result = await updateNote(dragged.id, { folderId: targetFolder.id });
+      if (result.ok) {
+        toast.success(`Note moved to "${targetFolder.name}"`);
+      } else {
+        toast.error(result.error || 'Failed to move note');
+      }
+    }
+    setDraggedItem(null);
+  };
+
   if (isLoading && notes.length === 0 && folders.length === 0) {
     return (
       <div className="flex items-center justify-center h-64">
@@ -743,10 +819,25 @@ export function NotesList() {
             {/* Folder cards */}
             {visibleFolders.map((folder) => {
               const itemCount = getFolderItemCount(folder);
+              const isDragging = draggedItem?.id === folder.id;
+              const isDropTarget = dropTargetFolderId === folder.id;
               return (
                 <Card
                   key={folder.id}
-                  className="cursor-pointer hover:shadow-md transition-all duration-200 hover:border-primary/30 group overflow-hidden"
+                  draggable={canDragItem(folder.ownerId)}
+                  onDragStart={(e) => {
+                    if (!canDragItem(folder.ownerId)) return;
+                    handleItemDragStart(e, folder.id, 'folder');
+                  }}
+                  onDragEnd={handleItemDragEnd}
+                  onDragOver={(e) => handleFolderCardDragOver(e, folder)}
+                  onDragLeave={() => setDropTargetFolderId(null)}
+                  onDrop={(e) => handleFolderCardDrop(e, folder)}
+                  className={cn(
+                    "cursor-pointer hover:shadow-md transition-all duration-200 hover:border-primary/30 group overflow-hidden",
+                    isDragging && "opacity-40",
+                    isDropTarget && "bg-primary/10 ring-1 ring-primary/30"
+                  )}
                   onClick={() => handleFolderClick(folder)}
                 >
                   <CardContent className="p-4">
@@ -842,10 +933,21 @@ export function NotesList() {
             })}
 
             {/* Note cards */}
-            {filteredAndSortedNotes.map((note) => (
+            {filteredAndSortedNotes.map((note) => {
+              const canDragNote = canDragItem(note.ownerId);
+              return (
               <Card
                 key={note.id}
-                className="cursor-pointer hover:shadow-md transition-all duration-200 hover:border-primary/30 group overflow-hidden"
+                draggable={canDragNote}
+                onDragStart={(e) => {
+                  if (!canDragNote) return;
+                  handleItemDragStart(e, note.id, 'note');
+                }}
+                onDragEnd={handleItemDragEnd}
+                className={cn(
+                  "cursor-pointer hover:shadow-md transition-all duration-200 hover:border-primary/30 group overflow-hidden",
+                  draggedItem?.id === note.id && "opacity-40"
+                )}
                 onClick={() => handleNoteClick(note)}
               >
                 <CardContent className="p-4">
@@ -928,7 +1030,8 @@ export function NotesList() {
                   </div>
                 </CardContent>
               </Card>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>

@@ -335,7 +335,7 @@ interface AppState {
 
   // Actions - CRUD Notes
   createNote: (data: Partial<Note>) => Promise<void>;
-  updateNote: (id: string, data: Partial<Note>) => Promise<void>;
+  updateNote: (id: string, data: Partial<Note>) => Promise<{ ok: true } | { ok: false; error: string }>;
   deleteNote: (id: string) => Promise<void>;
   // Actions - Note versions
   saveNoteVersion: (id: string, data: {
@@ -849,6 +849,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
+  // Returns a success signal instead of throwing: callers that already ignore
+  // the result (sidebar tree, note editor autosave) keep working unchanged.
   updateNote: async (id, data) => {
     try {
       const res = await fetch(api(`/api/notes/${id}`), {
@@ -856,13 +858,21 @@ export const useAppStore = create<AppState>((set, get) => ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(data),
       });
-      if (!res.ok) throw new Error('Failed to update note');
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ error: 'Failed to update note' }));
+        throw new Error(err.error || 'Failed to update note');
+      }
       const updatedNote: Note = await res.json();
       set((state) => ({
         notes: state.notes.map((n) => (n.id === id ? updatedNote : n)),
       }));
+      return { ok: true } as const;
     } catch (error) {
       console.error('Failed to update note:', error);
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : 'Failed to update note',
+      } as const;
     }
   },
 
